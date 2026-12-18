@@ -11,7 +11,7 @@ describe("content security policy", () => {
   it("allows only same-origin and hashed scripts, and forbids framing", () => {
     const policy = contentSecurityPolicy(["'sha256-abc='"]);
     const directives = new Map(policy.split("; ").map((part) => [part.split(" ")[0], part] as const));
-    assert.equal(directives.get("script-src"), "script-src 'self' 'sha256-abc='");
+    assert.equal(directives.get("script-src"), "script-src 'self' https://static.cloudflareinsights.com 'sha256-abc='");
     assert.equal(directives.get("frame-ancestors"), "frame-ancestors 'none'");
     assert.equal(directives.get("object-src"), "object-src 'none'");
     assert.equal(directives.get("default-src"), "default-src 'self'");

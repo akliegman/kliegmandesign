@@ -13,12 +13,13 @@ export function inlineScriptHashes(html: string): string[] {
 export function contentSecurityPolicy(scriptHashes: readonly string[]): string {
   return [
     "default-src 'self'",
-    `script-src 'self'${scriptHashes.length ? ` ${scriptHashes.join(" ")}` : ""}`,
+    // Cloudflare injects its Web Analytics beacon at the edge.
+    `script-src 'self' https://static.cloudflareinsights.com${scriptHashes.length ? ` ${scriptHashes.join(" ")}` : ""}`,
     // Radix injects <style> elements for scroll locking.
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     "font-src 'self' data:",
-    "connect-src 'self'",
+    "connect-src 'self' https://cloudflareinsights.com",
     "manifest-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
