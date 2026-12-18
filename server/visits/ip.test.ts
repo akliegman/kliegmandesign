@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { clientIp, formatIp, maskIp, parseCidr, cidrContains, parseIp } from "./ip";
+import { clientIp, formatIp, maskIp, parseCidr, cidrContains, parseIp, rateLimitKey } from "./ip";
 
 const CLOUDFLARE_EDGE = "172.70.1.1";
 
-function resolved(headers: Record<string, string>, socket = "10.0.0.1", heroku = true) {
-  const result = clientIp(headers, socket, heroku);
+function resolved(headers: Record<string, string>, socket = "10.0.0.1", heroku = true, trustCloudflare = true) {
+  const result = clientIp(headers, socket, heroku, trustCloudflare);
   return result ? { ip: formatIp(result.ip), viaCloudflare: result.viaCloudflare } : null;
 }
 
@@ -82,10 +82,34 @@ describe("clientIp behind Heroku and Cloudflare", () => {
     assert.equal(resolved({ "x-forwarded-for": CLOUDFLARE_EDGE, "cf-connecting-ip": "nope" }), null);
   });
 
+  it("uses the peer address when Cloudflare isn't trusted", () => {
+    assert.deepEqual(
+      resolved({ "x-forwarded-for": CLOUDFLARE_EDGE, "cf-connecting-ip": "192.0.2.1" }, "10.0.0.1", true, false),
+      { ip: CLOUDFLARE_EDGE, viaCloudflare: false },
+    );
+  });
+
+  it("refuses to pick one of several CF-Connecting-IP values", () => {
+    assert.equal(resolved({ "x-forwarded-for": CLOUDFLARE_EDGE, "cf-connecting-ip": "192.0.2.1, 198.51.100.2" }), null);
+  });
+
   it("uses the socket address outside Heroku", () => {
     assert.deepEqual(resolved({ "x-forwarded-for": "192.0.2.1" }, "::ffff:127.0.0.1", false), {
       ip: "127.0.0.1",
       viaCloudflare: false,
     });
+  });
+});
+
+describe("rateLimitKey", () => {
+  const key = (text: string) => rateLimitKey(parseIp(text) as NonNullable<ReturnType<typeof parseIp>>);
+
+  it("keys IPv4 by address and IPv6 by /64", () => {
+    assert.equal(key("198.51.100.7"), "198.51.100.7");
+    assert.notEqual(key("198.51.100.7"), key("198.51.100.8"));
+    assert.equal(key("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+    assert.equal(key("2001:db8:1:2:ffff:ffff:ffff:ffff"), key("2001:db8:1:2::1"));
+    assert.notEqual(key("2001:db8:1:3::1"), key("2001:db8:1:2::1"));
+    assert.equal(key("::ffff:198.51.100.7"), "198.51.100.7");
   });
 });

@@ -1,28 +1,26 @@
-import type { Application } from "express";
-import type { Sequelize } from "sequelize";
 import type { VisitsConfig } from "./config";
 import type { AsnTable } from "./network";
 import { downloadAsnTable } from "./network";
 import { createSlackNotifier } from "./notify";
-import { visitRoutes } from "./routes";
-import { createStore } from "./store";
+import type { VisitStore } from "./store";
 import { runDueJobs } from "./worker";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Mounts the collector and starts the notification worker on the web dyno. The queue lives in
- * Postgres, so pending notifications survive restarts; the timers only decide when to look.
- * Every failure here is logged and contained, so analytics can never take the site down.
+ * Starts the notification worker on the web dyno. The queue lives in Postgres, so pending
+ * notifications survive restarts; the timers only decide when to look. Every failure here is
+ * logged and contained, so analytics can never take the site down.
  */
-export function startVisits(app: Application, sequelize: Sequelize, config: VisitsConfig, log: (message: string) => void) {
-  const store = createStore(sequelize);
-  app.use("/api/visits", visitRoutes({ store, config, log }));
+export function startVisitWorker(store: VisitStore, config: VisitsConfig, log: (message: string) => void) {
   if (!config.enabled) {
     log("visits: disabled (set VISITS_ENABLED=true to collect)");
     return;
   }
   if (!config.slack) log("visits: no Slack credentials; visits are recorded but not sent");
+  if (config.invalidIgnoreNetworks > 0) {
+    log(`visits: ${config.invalidIgnoreNetworks} VISITS_IGNORE_NETWORKS entries aren't valid CIDRs and are ignored`);
+  }
 
   let network: AsnTable | null = null;
   const loadNetwork = () =>

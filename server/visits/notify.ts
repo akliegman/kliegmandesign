@@ -124,12 +124,12 @@ export function formatMessage(input: MessageInput): string {
   lines.push(`Device: ${[visit.browser, visit.os, visit.device].filter(Boolean).join(", ") || "unknown"}`);
 
   const source = [
-    visit.referrer_host ? `referrer ${visit.referrer_host}` : null,
-    visit.utm_source ? `utm_source ${visit.utm_source}` : null,
-    visit.utm_medium ? `utm_medium ${visit.utm_medium}` : null,
-    visit.utm_campaign ? `utm_campaign ${visit.utm_campaign}` : null,
-    visit.utm_content ? `utm_content ${visit.utm_content}` : null,
-    visit.utm_term ? `utm_term ${visit.utm_term}` : null,
+    visit.referrer_host ? `referrer \`${visit.referrer_host}\`` : null,
+    visit.utm_source ? `utm_source \`${visit.utm_source}\`` : null,
+    visit.utm_medium ? `utm_medium \`${visit.utm_medium}\`` : null,
+    visit.utm_campaign ? `utm_campaign \`${visit.utm_campaign}\`` : null,
+    visit.utm_content ? `utm_content \`${visit.utm_content}\`` : null,
+    visit.utm_term ? `utm_term \`${visit.utm_term}\`` : null,
   ].filter(Boolean);
   lines.push(`Arrived via: ${source.length > 0 ? source.join(", ") : "direct or unknown"}`);
 

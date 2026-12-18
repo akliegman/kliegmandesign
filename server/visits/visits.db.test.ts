@@ -8,10 +8,17 @@
  */
 import "dotenv/config";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, beforeEach, describe, it } from "node:test";
 import express from "express";
 import type { Server } from "http";
+import type { AccessConfig } from "../access";
+import { createApp } from "../app";
+import { parseBlocklist } from "../access/blocklist";
+import { ORIGIN_AUTH_HEADER } from "../access/origin";
 import { Sequelize } from "sequelize";
 import type { VisitsConfig } from "./config";
 import { parseCidrList } from "./ip";
@@ -19,7 +26,6 @@ import type { AsnTable } from "./network";
 import { createAsnTableBuilder } from "./network";
 import type { Notifier } from "./notify";
 import { NotifyError, createSlackNotifier } from "./notify";
-import { visitRoutes } from "./routes";
 import type { VisitStore } from "./store";
 import { createStore } from "./store";
 import { runDueJobs } from "./worker";
@@ -47,15 +53,18 @@ function asnTable(): AsnTable {
 function config(overrides: Partial<VisitsConfig> = {}): VisitsConfig {
   return {
     enabled: true,
-    behindHerokuRouter: true,
     allowedHosts: ["www.adamkliegman.com"],
     ignoreNetworks: [],
+    invalidIgnoreNetworks: 0,
     ipRetentionDays: 7,
     visitRetentionDays: 30,
     startDelaySeconds: 1,
     inactivityMinutes: 30,
     startCooldownMinutes: 30,
     maxNotificationsPerHour: 20,
+    maxNewVisitsPerHour: 300,
+    maxNewVisitsPerNetworkPerHour: 20,
+    maxEventsPerVisit: 200,
     maskIp: false,
     timeZone: "America/New_York",
     slack: null,
@@ -102,6 +111,16 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
   let server: Server;
   let baseUrl: string;
   let currentConfig: VisitsConfig;
+  let currentAccess: AccessConfig;
+  const clientBuild = mkdtempSync(join(tmpdir(), "kd-client-"));
+  writeFileSync(join(clientBuild, "index.html"), "<!doctype html><title>test</title><div id=root></div>");
+  const access = (overrides: Partial<AccessConfig> = {}): AccessConfig => ({
+    behindHerokuRouter: true,
+    originSecret: null,
+    enforceOrigin: false,
+    blocklist: [],
+    ...overrides,
+  });
 
   const table = asnTable();
   const deps = (notifier: Notifier | null, overrides: Partial<VisitsConfig> = {}) => ({
@@ -110,6 +129,20 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
     notifier,
     network: () => table,
     log: () => undefined,
+  });
+
+  const pending = new Set<Promise<unknown>>();
+  const writesSettled = async () => {
+    while (pending.size) await Promise.allSettled([...pending]);
+  };
+  const tracked = (inner: VisitStore): VisitStore => ({
+    ...inner,
+    recordEvent: (...args) => {
+      const write = inner.recordEvent(...args);
+      pending.add(write);
+      void write.finally(() => pending.delete(write)).catch(() => undefined);
+      return write;
+    },
   });
 
   const query = <T extends object>(sql: string, bind: unknown[] = []) =>
@@ -135,8 +168,7 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
       body: JSON.stringify(body),
     });
     assert.equal(response.status, 204);
-    // The collector answers before it writes, so give the write a moment to land.
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await writesSettled();
   }
 
   const pageview = (sessionId: string, path: string, extra: Record<string, unknown> = {}) => ({
@@ -160,9 +192,11 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
     sequelize = new Sequelize(DATABASE_URL as string, { logging: false });
     store = createStore(sequelize);
     currentConfig = config();
+    currentAccess = access();
     const app = express();
-    app.use("/api/visits", (request, response, next) =>
-      visitRoutes({ store, config: currentConfig, log: () => undefined })(request, response, next),
+    app.disable("x-powered-by");
+    app.use((request, response, next) =>
+      createApp({ access: currentAccess, visits: currentConfig, store: tracked(store), clientBuild, log: () => undefined })(request, response, next),
     );
     server = app.listen(0);
     baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -170,6 +204,7 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
 
   beforeEach(async () => {
     currentConfig = config();
+    currentAccess = access();
     await sequelize.query("DROP TABLE IF EXISTS visit_notifications, visit_events, visits CASCADE");
     await store.migrate();
   });
@@ -198,7 +233,7 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
     assert.match(start, /Network: EXAMPLE-CORP-AS \/ AS64500 \/ other/);
     assert.match(start, /IP: 203\.0\.113\.40\n/);
     assert.match(start, /Device: Chrome, macOS, desktop/);
-    assert.match(start, /Arrived via: referrer linkedin\.com, utm_source linkedin, utm_medium social/);
+    assert.match(start, /Arrived via: referrer `linkedin\.com`, utm_source `linkedin`, utm_medium `social`/);
     assert.match(start, /Pages so far: Home → Case study: spellbook/);
     assert.doesNotMatch(start, /company|confidence/i);
 
@@ -356,5 +391,126 @@ describe("visit analytics end to end", { skip: DATABASE_URL ? false : "set VISIT
       [session],
     );
     assert.deepEqual(visits, [{ closed: true }, { closed: false }]);
+  });
+
+  describe("security boundaries", () => {
+    const SECRET = "test-origin-secret-0123456789";
+    const CLAIMED = "192.0.2.66";
+    const sessionAt = (index: number) => `test-session-${String(index).padStart(6, "0")}`;
+
+    async function request(path: string, init: RequestInit & { headers?: Record<string, string> } = {}) {
+      const response = await fetch(`${baseUrl}${path}`, {
+        ...init,
+        headers: { "x-forwarded-for": `10.9.9.9, ${CLOUDFLARE_EDGE}`, "cf-connecting-ip": "198.51.100.200", ...init.headers },
+      });
+      await writesSettled();
+      return response;
+    }
+
+    it("trusts Cloudflare headers only with the origin secret", async () => {
+      currentAccess = access({ originSecret: SECRET });
+      await send({ ip: CLAIMED }, pageview("a1b2c3d4-0000-4000-8000-000000000101", "/"));
+      assert.equal(await count("visits"), 0);
+      await send({ ip: CLAIMED }, { ...pageview("a1b2c3d4-0000-4000-8000-000000000102", "/"), consent: "granted" });
+      const stored = await query<{ ip: string; country: string | null }>("SELECT ip, country FROM visits");
+      assert.deepEqual(stored, [{ ip: CLOUDFLARE_EDGE, country: null }]);
+      await send({ ip: "198.51.100.103", headers: { [ORIGIN_AUTH_HEADER]: SECRET } }, pageview("a1b2c3d4-0000-4000-8000-000000000103", "/"));
+      const rows = await query<{ ip: string; country: string | null }>("SELECT ip, country FROM visits ORDER BY id");
+      assert.deepEqual(rows[1], { ip: "198.51.100.103", country: "US" });
+    });
+
+    it("refuses requests without the origin secret when enforcing", async () => {
+      currentAccess = access({ originSecret: SECRET, enforceOrigin: true });
+      for (const [method, path] of [["GET", "/"], ["GET", "/adamkliegman_resume_2026.pdf"], ["GET", "/api/visits/policy"], ["HEAD", "/"], ["POST", "/api/visits/events"], ["PUT", "/"]] as const) {
+        const response = await request(path, {
+          method,
+          headers: { origin: "https://www.adamkliegman.com", "content-type": "text/plain", [ORIGIN_AUTH_HEADER]: "wrong" },
+          body: method === "POST" || method === "PUT" ? JSON.stringify(pageview("a1b2c3d4-0000-4000-8000-000000000104", "/")) : undefined,
+        });
+        assert.equal(response.status, 403, `${method} ${path}`);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+      }
+      assert.equal(await count("visits"), 0);
+      const allowed = await request("/", { headers: { [ORIGIN_AUTH_HEADER]: SECRET } });
+      assert.equal(allowed.status, 200);
+    });
+
+    it("blocks listed addresses on every method and path", async () => {
+      const blocked = "198.51.100.66";
+      currentAccess = access({
+        blocklist: parseBlocklist(
+          JSON.stringify([
+            { id: "KD-TEST-1", ip: blocked, expires: new Date(Date.now() + 86_400_000).toISOString() },
+            { id: "KD-TEST-OLD", ip: "198.51.100.67", expires: new Date(Date.now() - 1000).toISOString() },
+          ]),
+        ).entries,
+      });
+      const as = (ip: string) => ({ "cf-connecting-ip": ip });
+      for (const [method, path] of [["GET", "/"], ["GET", "/work/spellbook"], ["GET", "/favicon.ico"], ["GET", "/api/visits/policy"], ["HEAD", "/"], ["OPTIONS", "/"], ["DELETE", "/api/visits/events"]] as const) {
+        assert.equal((await request(path, { method, headers: as(blocked) })).status, 403, `${method} ${path}`);
+      }
+      assert.equal((await request("/", { headers: as(`::ffff:${blocked}`) })).status, 403);
+      const event = await request("/api/visits/events", {
+        method: "POST",
+        headers: { ...as(blocked), origin: "https://www.adamkliegman.com", "content-type": "text/plain" },
+        body: JSON.stringify(pageview("a1b2c3d4-0000-4000-8000-000000000105", "/")),
+      });
+      assert.equal(event.status, 403);
+      assert.equal(await count("visits"), 0);
+
+      assert.equal((await request("/", { headers: as("198.51.100.65") })).status, 200);
+      assert.equal((await request("/", { headers: as("198.51.100.67") })).status, 200, "expired entry still blocking");
+      await send({ ip: "198.51.100.65" }, pageview("a1b2c3d4-0000-4000-8000-000000000106", "/"));
+      assert.equal(await count("visits"), 1);
+    });
+
+    it("caps new visits per network", async () => {
+      currentConfig = config({ maxNewVisitsPerNetworkPerHour: 20 });
+      for (let index = 0; index < 60; index++) {
+        const host = (0x1000 + index).toString(16);
+        await send({ ip: `2001:db8:1:2::${host}` }, { ...pageview(sessionAt(index), "/"), consent: "granted" });
+      }
+      assert.equal(await count("visits"), 20);
+      assert.equal(await count("visit_notifications"), 40);
+      await send({ ip: "198.51.100.20" }, pageview("a1b2c3d4-0000-4000-8000-000000000107", "/"));
+      assert.equal(await count("visits"), 21);
+    });
+
+    it("caps new visits overall and events per visit", async () => {
+      currentConfig = config({ maxNewVisitsPerHour: 5, maxEventsPerVisit: 3 });
+      for (let index = 0; index < 8; index++) {
+        await send({ ip: `198.51.${100 + index}.9` }, pageview(sessionAt(index), "/"));
+      }
+      assert.equal(await count("visits"), 5);
+      for (let index = 0; index < 6; index++) {
+        await send({ ip: "198.51.100.9" }, pageview(sessionAt(0), `/work/page-${index}`));
+      }
+      const [row] = await query<{ events: string }>(
+        "SELECT count(*) AS events FROM visit_events e JOIN visits v ON v.id = e.visit_id WHERE v.session_id = $1",
+        [sessionAt(0)],
+      );
+      assert.equal(Number(row?.events), 3);
+    });
+
+    it("serves requests with a foreign Origin header", async () => {
+      const response = await request("/", { headers: { origin: "https://example.com" } });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("access-control-allow-origin"), null);
+    });
+
+    it("sends security headers and no /api/env", async () => {
+      const page = await request("/work/spellbook", { headers: { "x-forwarded-proto": "https" } });
+      assert.equal(page.status, 200);
+      assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+      assert.equal(page.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(page.headers.get("strict-transport-security"), "max-age=31536000");
+      assert.equal(page.headers.get("x-powered-by"), null);
+      const root = await request("/");
+      assert.match(root.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+      assert.equal(root.headers.get("strict-transport-security"), null, "HSTS sent over plain HTTP");
+      const removed = await request("/api/env");
+      assert.equal(removed.status, 404);
+      assert.equal((await request("/api/env", { method: "POST" })).status, 404);
+    });
   });
 });

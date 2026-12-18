@@ -1,5 +1,7 @@
 import https from "https";
-import readline from "readline";
+import type { Readable } from "stream";
+import { pipeline } from "stream/promises";
+import { StringDecoder } from "string_decoder";
 import { createGunzip } from "zlib";
 import type { ParsedIp } from "./ip";
 import { parseIp } from "./ip";
@@ -171,6 +173,46 @@ export function lookupNetwork(table: AsnTable | null, ip: ParsedIp): NetworkInfo
 
 const ASN_DATA_URL = "https://iptoasn.com/data/ip2asn-combined.tsv.gz";
 
+export const ASN_LIMITS = { maxBytes: 256 * 1024 * 1024, maxRows: 2_000_000, minRows: 100_000 };
+
+export async function readAsnTable(input: Readable, limits = ASN_LIMITS): Promise<AsnTable> {
+  const builder = createAsnTableBuilder();
+  let bytes = 0;
+  let rows = 0;
+  let partial = "";
+  const decoder = new StringDecoder("utf8");
+  // pipeline rejects with an AbortError; keep the limit's message.
+  let exceeded: Error | null = null;
+  const stop = (message: string) => {
+    exceeded = new Error(message);
+    throw exceeded;
+  };
+  try {
+    await pipeline(input, createGunzip(), async (chunks: AsyncIterable<Buffer>) => {
+      for await (const chunk of chunks) {
+        bytes += chunk.length;
+        if (bytes > limits.maxBytes) stop("ASN data is larger than expected");
+        const lines = (partial + decoder.write(chunk)).split("\n");
+        partial = lines.pop() ?? "";
+        for (const line of lines) {
+          rows += 1;
+          if (rows > limits.maxRows) stop("ASN data has more rows than expected");
+          builder.add(line);
+        }
+      }
+    });
+  } catch (error: unknown) {
+    throw exceeded ?? error;
+  }
+  partial += decoder.end();
+  if (partial) {
+    rows += 1;
+    builder.add(partial);
+  }
+  if (rows < limits.minRows) throw new Error("ASN data has fewer rows than expected");
+  return builder.build();
+}
+
 /** Downloads and parses the dataset. The URL is fixed; nothing visitor-supplied is fetched. */
 export function downloadAsnTable(): Promise<AsnTable> {
   return new Promise((resolve, reject) => {
@@ -180,11 +222,7 @@ export function downloadAsnTable(): Promise<AsnTable> {
         reject(new Error(`ASN download returned ${response.statusCode}`));
         return;
       }
-      const builder = createAsnTableBuilder();
-      const lines = readline.createInterface({ input: response.pipe(createGunzip()) });
-      lines.on("line", (line) => builder.add(line));
-      lines.on("close", () => resolve(builder.build()));
-      lines.on("error", reject);
+      readAsnTable(response).then(resolve, reject);
     });
     request.on("timeout", () => request.destroy(new Error("ASN download timed out")));
     request.on("error", reject);

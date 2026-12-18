@@ -148,19 +148,23 @@ function first(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
+export function rateLimitKey(ip: ParsedIp): string {
+  return ip.version === 4 ? formatIp(ip) : `${formatIp({ version: 6, value: networkOf(ip.value, 64) })}/64`;
+}
+
 /**
  * Finds the visitor's address behind Heroku's router and, when present, Cloudflare.
  *
  * Heroku appends the address that connected to its router to the right of X-Forwarded-For, so
  * only the last entry is trustworthy; everything before it was supplied by the client. When that
- * peer is a Cloudflare edge, Cloudflare's CF-Connecting-IP names the visitor. A CF-Connecting-IP
- * from any other peer is ignored, since anyone can send the header to the herokuapp.com hostname.
+ * peer is a Cloudflare edge and `trustCloudflare` is set, CF-Connecting-IP names the visitor.
  * Without the router (local development) the socket address is used.
  */
 export function clientIp(
   headers: ClientIpHeaders,
   socketAddress: string | undefined,
   behindHerokuRouter: boolean,
+  trustCloudflare = true,
 ): { ip: ParsedIp; viaCloudflare: boolean } | null {
   if (!behindHerokuRouter) {
     const ip = socketAddress ? parseIp(socketAddress) : null;
@@ -172,7 +176,7 @@ export function clientIp(
   const peer = peerText ? parseIp(peerText) : null;
   if (!peer) return null;
 
-  if (inAnyCidr(cloudflare, peer)) {
+  if (trustCloudflare && inAnyCidr(cloudflare, peer)) {
     const connecting = first(headers["cf-connecting-ip"]);
     const ip = connecting ? parseIp(connecting) : null;
     return ip ? { ip, viaCloudflare: true } : null;

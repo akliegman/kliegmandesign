@@ -99,6 +99,14 @@ export interface EventRow {
   engaged_ms: number | null;
 }
 
+export interface RecordLimits {
+  maxNewVisitsPerHour: number;
+  maxNewVisitsPerNetworkPerHour: number;
+  maxEventsPerVisit: number;
+}
+
+export type RecordOutcome = "recorded" | "visit-limit" | "event-limit";
+
 export interface NotificationJob {
   id: string;
   visit_id: string;
@@ -122,10 +130,29 @@ export function createStore(sequelize: Sequelize) {
     async recordEvent(
       payload: VisitPayload,
       context: VisitContext,
-      options: { startDelaySeconds: number; inactivityMinutes: number },
-    ): Promise<void> {
-      await sequelize.transaction(async (transaction) => {
+      options: RecordLimits & { startDelaySeconds: number; inactivityMinutes: number },
+    ): Promise<RecordOutcome> {
+      return sequelize.transaction(async (transaction) => {
         const attribution = payload.attribution;
+        const [open] = await sequelize.query<{ id: string; events: string }>(
+          `SELECT v.id, (SELECT count(*) FROM visit_events e WHERE e.visit_id = v.id) AS events
+           FROM visits v WHERE v.session_id = $1 AND v.closed_at IS NULL`,
+          { bind: [payload.sessionId], type: QueryTypes.SELECT, transaction },
+        );
+        if (open && Number(open.events) >= options.maxEventsPerVisit) return "event-limit";
+        if (!open) {
+          const [recent] = await sequelize.query<{ total: string; network: string }>(
+            `SELECT count(*) AS total, count(*) FILTER (WHERE ip_masked = $1) AS network
+             FROM visits WHERE started_at > now() - interval '1 hour'`,
+            { bind: [context.ipMasked], type: QueryTypes.SELECT, transaction },
+          );
+          if (
+            Number(recent?.total ?? 0) >= options.maxNewVisitsPerHour ||
+            Number(recent?.network ?? 0) >= options.maxNewVisitsPerNetworkPerHour
+          ) {
+            return "visit-limit";
+          }
+        }
         const [visit] = await sequelize.query<{ id: string }>(
           `INSERT INTO visits (session_id, consent, ip, ip_masked, country, region, city, browser, os, device,
              referrer_host, utm_source, utm_medium, utm_campaign, utm_content, utm_term)
@@ -183,6 +210,7 @@ export function createStore(sequelize: Sequelize) {
              WHERE visit_notifications.kind = 'summary' AND visit_notifications.status = 'pending'`,
           { bind: [visit.id, options.startDelaySeconds, options.inactivityMinutes], transaction },
         );
+        return "recorded";
       });
     },
 
