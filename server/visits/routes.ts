@@ -13,6 +13,7 @@ export interface RouteDeps {
   config: VisitsConfig;
   log: (message: string) => void;
   clientOf: (request: Request) => ResolvedClient | null;
+  onLimit?: (outcome: "visit-limit" | "event-limit") => void;
 }
 
 /** A fixed-window counter per address. In memory, since it only needs to blunt floods. */
@@ -116,7 +117,10 @@ export function visitRoutes(deps: RouteDeps): Router {
             maxEventsPerVisit: config.maxEventsPerVisit,
           },
         );
-        if (outcome !== "recorded") noteLimit(outcome);
+        if (outcome !== "recorded") {
+          noteLimit(outcome);
+          deps.onLimit?.(outcome);
+        }
       } catch {
         log("visits: failed to record an event");
       }

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import type { ParsedIp } from "../visits/ip";
-import { clientIp } from "../visits/ip";
+import { clientIp, formatIp } from "../visits/ip";
+import type { Alerts } from "./alerts";
 import type { BlockEntry } from "./blocklist";
 import { describeBlocklist, findBlock, parseBlocklist } from "./blocklist";
 import { hasOriginSecret } from "./origin";
@@ -45,11 +46,17 @@ function refuse(response: Response) {
   response.status(403).set("Cache-Control", "no-store").type("text/plain").send("Forbidden");
 }
 
-export function accessControls(config: AccessConfig, now: () => Date = () => new Date()) {
+export function accessControls(config: AccessConfig, alerts?: Alerts, now: () => Date = () => new Date()) {
   return (request: Request, response: Response, next: NextFunction) => {
-    if (config.behindHerokuRouter && config.enforceOrigin && !fromZone(request, config)) return refuse(response);
+    if (config.behindHerokuRouter && config.enforceOrigin && !fromZone(request, config)) {
+      alerts?.note("origin");
+      return refuse(response);
+    }
     const client = resolveClient(request, config);
-    if (client && findBlock(config.blocklist, client.ip, now())) return refuse(response);
+    if (client && findBlock(config.blocklist, client.ip, now())) {
+      alerts?.note("blocked", formatIp(client.ip));
+      return refuse(response);
+    }
     response.locals.client = client;
     next();
   };
