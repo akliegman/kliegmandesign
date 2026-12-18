@@ -3,7 +3,8 @@ import type { NextFunction, Request, Response, Router } from "express";
 import type { VisitsConfig } from "./config";
 import { hasOptOutSignal, requiresConsent } from "./consent";
 import { parsePayload } from "./events";
-import { clientIp, formatIp, inAnyCidr, maskIp } from "./ip";
+import type { ResolvedClient } from "../access";
+import { formatIp, inAnyCidr, maskIp, rateLimitKey } from "./ip";
 import type { VisitStore } from "./store";
 import { describeUserAgent, isAutomatedUserAgent } from "./userAgent";
 
@@ -11,6 +12,7 @@ export interface RouteDeps {
   store: VisitStore;
   config: VisitsConfig;
   log: (message: string) => void;
+  clientOf: (request: Request) => ResolvedClient | null;
 }
 
 /** A fixed-window counter per address. In memory, since it only needs to blunt floods. */
@@ -64,15 +66,19 @@ function originAllowed(request: Request, config: VisitsConfig): boolean {
  * filtering, and the page never waits on or reacts to analytics beyond the consent answer.
  */
 export function visitRoutes(deps: RouteDeps): Router {
-  const { store, config, log } = deps;
+  const { store, config, log, clientOf } = deps;
   const router = express.Router();
   const allow = createRateLimiter(60, 60_000);
-
-  const resolveIp = (request: Request) =>
-    clientIp(request.headers, request.socket.remoteAddress, config.behindHerokuRouter);
+  const lastNoted = new Map<string, number>();
+  const noteLimit = (outcome: string) => {
+    const now = Date.now();
+    if (now - (lastNoted.get(outcome) ?? 0) < 10 * 60_000) return;
+    lastNoted.set(outcome, now);
+    log(`visits: ${outcome} reached; dropping events`);
+  };
 
   router.get("/policy", (request: Request, response: Response) => {
-    const { country } = location(request, resolveIp(request)?.viaCloudflare ?? false);
+    const { country } = location(request, clientOf(request)?.viaCloudflare ?? false);
     response.set("Cache-Control", "no-store");
     response.json({ enabled: config.enabled, consentRequired: requiresConsent(country) });
   });
@@ -84,10 +90,10 @@ export function visitRoutes(deps: RouteDeps): Router {
       response.status(204).end();
       if (!config.enabled || !originAllowed(request, config) || hasOptOutSignal(request.headers)) return;
 
-      const resolved = resolveIp(request);
+      const resolved = clientOf(request);
       if (!resolved || inAnyCidr(config.ignoreNetworks, resolved.ip)) return;
       const { ip, viaCloudflare } = resolved;
-      if (!allow(formatIp(ip))) return;
+      if (!allow(rateLimitKey(ip))) return;
 
       const userAgent = header(request, "user-agent") ?? undefined;
       if (isAutomatedUserAgent(userAgent)) return;
@@ -99,11 +105,18 @@ export function visitRoutes(deps: RouteDeps): Router {
       if (requiresConsent(place.country) && payload.consent !== "granted") return;
 
       try {
-        await store.recordEvent(
+        const outcome = await store.recordEvent(
           payload,
           { ip: formatIp(ip), ipMasked: maskIp(ip), ...place, ...describeUserAgent(userAgent) },
-          { startDelaySeconds: config.startDelaySeconds, inactivityMinutes: config.inactivityMinutes },
+          {
+            startDelaySeconds: config.startDelaySeconds,
+            inactivityMinutes: config.inactivityMinutes,
+            maxNewVisitsPerHour: config.maxNewVisitsPerHour,
+            maxNewVisitsPerNetworkPerHour: config.maxNewVisitsPerNetworkPerHour,
+            maxEventsPerVisit: config.maxEventsPerVisit,
+          },
         );
+        if (outcome !== "recorded") noteLimit(outcome);
       } catch {
         log("visits: failed to record an event");
       }
